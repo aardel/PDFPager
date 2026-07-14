@@ -28,6 +28,13 @@ export interface TextEdit {
   // across the page's fonts instead (see utils/textEdit.ts); this hint only
   // steers the on-screen editor font and the standard-font fallback choice.
   fontFamilyHint?: string;
+  // Cover-patch and replacement-text colors, as 0-1 RGB triples sampled from
+  // the rendered page around the original run (see TextEditModal.tsx) — so a
+  // patch over a non-white background blends in instead of leaving a visible
+  // white box, and the new text stays legible against it. Missing (edits
+  // made before this existed) falls back to white patch / black text.
+  backgroundColor?: [number, number, number];
+  textColor?: [number, number, number];
 }
 
 export interface ProcessedPage {

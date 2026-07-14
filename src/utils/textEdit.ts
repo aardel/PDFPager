@@ -231,19 +231,21 @@ async function bakeOnce(arrayBuffer: ArrayBuffer, pages: ProcessedPage[], useExt
       if (!isExactMatch) allExactMatches = false;
       // Cover with generous padding for descenders/ascenders (pdf.js's item
       // height approximates the font bbox, not exact per-glyph extents).
+      const [bgR, bgG, bgB] = edit.backgroundColor ?? [1, 1, 1];
+      const [fgR, fgG, fgB] = edit.textColor ?? [0, 0, 0];
       page.drawRectangle({
         x: edit.x - 1,
         y: edit.y - edit.height * 0.3,
         width: edit.width + 2,
         height: edit.height * 1.4,
-        color: rgb(1, 1, 1),
+        color: rgb(bgR, bgG, bgB),
       });
       page.drawText(edit.newText, {
         x: edit.x,
         y: edit.y,
         size: edit.fontSize,
         font,
-        color: rgb(0, 0, 0),
+        color: rgb(fgR, fgG, fgB),
       });
     }
   }

@@ -542,6 +542,21 @@ input[type="text"]:focus {
   opacity: 0.6;
 }
 
+/* Mirrors pdfjs-dist/web/pdf_viewer.css's .textLayer rules — without these,
+   pdf.js's TextLayer positions every span via `left`/`top`, which only takes
+   effect under position:absolute; omitting this makes every span lay out in
+   normal flow and every getBoundingClientRect() measurement wrong. */
+.pdfpager-text-measure-layer {
+  transform-origin: 0 0;
+  line-height: 1;
+}
+.pdfpager-text-measure-layer span,
+.pdfpager-text-measure-layer br {
+  position: absolute;
+  white-space: pre;
+  transform-origin: 0% 0%;
+}
+
 /* ===== Workspace Split Layout ===== */
 .workspace-root {
   flex: 1;

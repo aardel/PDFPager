@@ -1106,7 +1106,7 @@ export default function App() {
         <div className="logo-lockup">
           <div className="logo-icon">P</div>
           <span className="logo-text">PDF Splitter</span>
-          <span className="logo-version">V2.3</span>
+          <span className="logo-version">V2.10</span>
         </div>
 
         {queue.length > 0 && (
