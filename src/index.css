@@ -557,6 +557,37 @@ input[type="text"]:focus {
   transform-origin: 0% 0%;
 }
 
+.add-text-box .add-text-delete {
+  display: none;
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: var(--danger, #d33);
+  color: #fff;
+  cursor: pointer;
+  padding: 0;
+}
+.add-text-box:hover .add-text-delete {
+  display: flex;
+}
+
+.add-text-icon-btn {
+  position: relative;
+}
+.add-text-icon-badge {
+  position: absolute;
+  bottom: 3px;
+  right: 3px;
+  background: var(--bg-card, #fff);
+  border-radius: 50%;
+}
+
 /* ===== Workspace Split Layout ===== */
 .workspace-root {
   flex: 1;

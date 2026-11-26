@@ -37,6 +37,17 @@ export interface TextEdit {
   textColor?: [number, number, number];
 }
 
+// A free-standing piece of text placed anywhere on the page (dates, stamps,
+// notes) — unlike TextEdit, it isn't tied to an existing text run, so baking
+// it needs no cover patch and no page-font matching, just a plain draw.
+export interface AddedText {
+  id: string;
+  text: string;
+  x: number; y: number; // baseline origin, PDF user-space
+  fontSize: number;
+  color: [number, number, number]; // 0-1 RGB
+}
+
 export interface ProcessedPage {
   id: number;          // Unique ID
   pageIndex: number;   // 0-indexed page in original PDF
@@ -50,6 +61,7 @@ export interface ProcessedPage {
   insertId?: string;   // Key of the source PDF bytes in IndexedDB (persists across reloads)
   crop?: CropRect;     // Optional rectangular crop, applied as a PDF CropBox
   textEdits?: TextEdit[]; // Cover-and-replace text edits (see utils/textEdit.ts)
+  addedTexts?: AddedText[]; // Free-standing added text (see utils/addText.ts)
 }
 
 /** Stable signature of the crop set, for deciding when a re-bake is needed. */
@@ -72,6 +84,16 @@ export function textEditSignature(pages: ProcessedPage[]): string {
   );
 }
 
+/** Stable signature of the added-text set, for deciding when a re-bake is needed. */
+export function addedTextSignature(pages: ProcessedPage[]): string {
+  return JSON.stringify(
+    pages
+      .filter(p => p.addedTexts?.length)
+      .map(p => ({ i: p.pageIndex, a: p.addedTexts }))
+      .sort((a, b) => a.i - b.i)
+  );
+}
+
 /**
  * Signature of one tag's current page composition — everything that would
  * change the exported PDF for that section: which pages, in what order
@@ -83,7 +105,7 @@ export function sectionSignature(tag: string, pages: ProcessedPage[]): string {
   return JSON.stringify(
     pages
       .filter(p => !p.isDeleted && p.tag === tag)
-      .map(p => ({ i: p.pageIndex, r: p.rotation, c: p.crop, t: p.textEdits }))
+      .map(p => ({ i: p.pageIndex, r: p.rotation, c: p.crop, t: p.textEdits, a: p.addedTexts }))
   );
 }
 

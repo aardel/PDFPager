@@ -3,12 +3,13 @@ import { WelcomeScreen } from './components/WelcomeScreen';
 import { Workspace } from './components/Workspace';
 import { WorkspaceViewBar } from './components/WorkspaceViewBar';
 import type { WorkspaceChrome } from './components/workspaceChrome';
-import { getPdfPageCount, processAndSplitPDF, buildCleanedDocument, appendImagePage, appendPdfPages, mergePdfBuffers, bakeCrops, cropSignature, sectionSignature, textEditSignature, ProcessedPage, CropRect, TextEdit, ExportCancelled, isAppendedPage } from './utils/pdfProcessor';
+import { getPdfPageCount, processAndSplitPDF, buildCleanedDocument, appendImagePage, appendPdfPages, mergePdfBuffers, bakeCrops, cropSignature, sectionSignature, textEditSignature, addedTextSignature, ProcessedPage, CropRect, TextEdit, AddedText, ExportCancelled, isAppendedPage } from './utils/pdfProcessor';
 import { ScanCoverModal } from './components/ScanCoverModal';
 import { InsertPdfModal } from './components/InsertPdfModal';
 import { CoverWarningModal } from './components/CoverWarningModal';
 import { CropModal } from './components/CropModal';
 import { TextEditModal } from './components/TextEditModal';
+import { AddTextModal } from './components/AddTextModal';
 import { ExportConfirmModal, type ResolvedFile } from './components/ExportConfirmModal';
 import { RestoreOriginalModal } from './components/RestoreOriginalModal';
 import { filterBasicPresets, getExportFileName, sanitizeExportFileName } from './utils/tagUtils';
@@ -18,6 +19,7 @@ import { saveCoverImage, loadCoverImage, loadCoverRaw, pruneCoverImages } from '
 import { saveOriginal, loadOriginal, hasOriginal } from './utils/originalStore';
 import { needsDecryption, decryptPdf } from './utils/pdfDecrypt';
 import { bakeTextEdits } from './utils/textEdit';
+import { bakeAddedTexts } from './utils/addText';
 import {
   supportsFileSystemAccess,
   hasOutputDirectory,
@@ -108,6 +110,7 @@ export default function App() {
   useEffect(() => { sourceBufferRef.current = sourceBuffer; }, [sourceBuffer]);
   const [cropTargetId, setCropTargetId] = useState<number | null>(null);
   const [textEditTargetId, setTextEditTargetId] = useState<number | null>(null);
+  const [addTextTargetId, setAddTextTargetId] = useState<number | null>(null);
   const [pages, setPages] = useState<ProcessedPage[]>([]);
   const [presets, setPresets] = useState<string[]>([]);
   // Mirror of `presets` so the word-change subscriber can push the current
@@ -204,7 +207,8 @@ export default function App() {
   // redundantly re-bake on first load.
   const cropSig = useMemo(() => cropSignature(pages), [pages]);
   const textEditSig = useMemo(() => textEditSignature(pages), [pages]);
-  const bakeSig = `${cropSig}|${textEditSig}`;
+  const addedTextSig = useMemo(() => addedTextSignature(pages), [pages]);
+  const bakeSig = `${cropSig}|${textEditSig}|${addedTextSig}`;
   const lastBakeRef = useRef<{ src: ArrayBuffer | null; sig: string }>({ src: null, sig: '' });
   useEffect(() => {
     if (!sourceBuffer) return;
@@ -213,7 +217,9 @@ export default function App() {
     (async () => {
       const cropped = await bakeCrops(sourceBuffer, pagesRef.current);
       if (!alive) return;
-      const { buffer: baked } = await bakeTextEdits(cropped, pagesRef.current);
+      const { buffer: textBaked } = await bakeTextEdits(cropped, pagesRef.current);
+      if (!alive) return;
+      const baked = await bakeAddedTexts(textBaked, pagesRef.current);
       if (!alive) return;
       lastBakeRef.current = { src: sourceBuffer, sig: bakeSig };
       setPdfBuffer(baked);
@@ -511,6 +517,15 @@ export default function App() {
     setTextEditTargetId(null);
   }, [handleSetPages]);
 
+  // Replaces a page's added-text set wholesale. Same rebake-effect pickup as crop/text-edits.
+  const handleSaveAddedTexts = useCallback((pageId: number, texts: AddedText[]) => {
+    const next = pagesRef.current.map(p =>
+      p.id === pageId ? { ...p, addedTexts: texts.length ? texts : undefined } : p
+    );
+    handleSetPages(next);
+    setAddTextTargetId(null);
+  }, [handleSetPages]);
+
   // Re-adjust the perspective of an already-inserted cover using its stored
   // raw capture. Opens the corner editor (ScanCoverModal in seed mode).
   const [readjust, setReadjust] = useState<
@@ -569,7 +584,7 @@ export default function App() {
       }));
       const baked = await bakeCrops(buffer, freshPages);
       resetHistory();
-      lastBakeRef.current = { src: buffer, sig: `${cropSignature(freshPages)}|${textEditSignature(freshPages)}` };
+      lastBakeRef.current = { src: buffer, sig: `${cropSignature(freshPages)}|${textEditSignature(freshPages)}|${addedTextSignature(freshPages)}` };
       setSourceBuffer(buffer);
       setPdfBuffer(baked);
       setPages(freshPages);
@@ -687,12 +702,14 @@ export default function App() {
         // rebake effect doesn't immediately re-bake the same thing.
         const cropBaked = await bakeCrops(workingBuffer, initialPages);
         if (token !== loadTokenRef.current) return;
-        const { buffer: baked } = await bakeTextEdits(cropBaked, initialPages);
+        const { buffer: textBaked } = await bakeTextEdits(cropBaked, initialPages);
+        if (token !== loadTokenRef.current) return;
+        const baked = await bakeAddedTexts(textBaked, initialPages);
         if (token !== loadTokenRef.current) return;
 
         activeFileKeyRef.current = fileKey;
         resetHistory();
-        lastBakeRef.current = { src: workingBuffer, sig: `${cropSignature(initialPages)}|${textEditSignature(initialPages)}` };
+        lastBakeRef.current = { src: workingBuffer, sig: `${cropSignature(initialPages)}|${textEditSignature(initialPages)}|${addedTextSignature(initialPages)}` };
         setSourceBuffer(workingBuffer);
         setPdfBuffer(baked);
         setPages(initialPages);
@@ -1106,7 +1123,7 @@ export default function App() {
         <div className="logo-lockup">
           <div className="logo-icon">P</div>
           <span className="logo-text">PDF Splitter</span>
-          <span className="logo-version">V2.10</span>
+          <span className="logo-version">V2.14</span>
         </div>
 
         {queue.length > 0 && (
@@ -1219,6 +1236,7 @@ export default function App() {
             onInsertPdf={() => insertPdfInputRef.current?.click()}
             onRequestCrop={(pageId) => setCropTargetId(pageId)}
             onRequestTextEdit={(pageId) => setTextEditTargetId(pageId)}
+            onRequestAddText={(pageId) => setAddTextTargetId(pageId)}
             onReadjustCover={handleReadjustCover}
             onChromeChange={setWorkspaceChrome}
             isExporting={isExporting}
@@ -1339,6 +1357,21 @@ export default function App() {
             existingEdits={page.textEdits ?? []}
             onSave={(edits) => handleSaveTextEdits(textEditTargetId, edits)}
             onClose={() => setTextEditTargetId(null)}
+          />
+        );
+      })()}
+
+      {addTextTargetId != null && sourceBuffer && (() => {
+        const page = pages.find(p => p.id === addTextTargetId);
+        if (!page) return null;
+        return (
+          <AddTextModal
+            sourceBuffer={sourceBuffer}
+            pageIndex={page.pageIndex}
+            rotation={page.rotation}
+            existingTexts={page.addedTexts ?? []}
+            onSave={(texts) => handleSaveAddedTexts(addTextTargetId, texts)}
+            onClose={() => setAddTextTargetId(null)}
           />
         );
       })()}

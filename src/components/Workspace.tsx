@@ -57,6 +57,7 @@ import {
   Redo2,
   Smartphone,
   Pencil,
+  Plus,
 } from 'lucide-react';
 
 interface WorkspaceProps {
@@ -90,6 +91,7 @@ interface WorkspaceProps {
   onCancelExport: () => void;
   onRequestCrop: (pageId: number) => void;
   onRequestTextEdit: (pageId: number) => void;
+  onRequestAddText: (pageId: number) => void;
   onReadjustCover: (pageId: number) => void;
   onChromeChange?: (chrome: WorkspaceChrome | null) => void;
 }
@@ -137,6 +139,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   onCancelExport,
   onRequestCrop,
   onRequestTextEdit,
+  onRequestAddText,
   onReadjustCover,
   onChromeChange,
 }) => {
@@ -1359,6 +1362,15 @@ export const Workspace: React.FC<WorkspaceProps> = ({
               disabled={!activePage || activePage.isDeleted}
             >
               <TypeIcon size={15} />
+            </button>
+            <button
+              className="btn-icon add-text-icon-btn"
+              title="Add text"
+              onClick={() => activePage && onRequestAddText(activePage.id)}
+              disabled={!activePage || activePage.isDeleted}
+            >
+              <TypeIcon size={15} />
+              <Plus size={9} className="add-text-icon-badge" strokeWidth={3} />
             </button>
             {activePage?.isCover && (
               <button
