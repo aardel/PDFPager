@@ -20,6 +20,7 @@ import { saveOriginal, loadOriginal, hasOriginal } from './utils/originalStore';
 import { needsDecryption, decryptPdf } from './utils/pdfDecrypt';
 import { bakeTextEdits } from './utils/textEdit';
 import { bakeAddedTexts } from './utils/addText';
+import { bakeReplacements, replacementSignature, type EditResult } from './utils/pdfTextEngine';
 import {
   supportsFileSystemAccess,
   hasOutputDirectory,
@@ -95,6 +96,8 @@ function dedupeTags(tags: string[]): string[] {
   }
   return out;
 }
+
+const NO_REPLACE_OUTCOME: { results: Record<string, EditResult>; error?: string } = { results: {} };
 
 export default function App() {
   const { logout } = useAuth();
@@ -208,20 +211,27 @@ export default function App() {
   const cropSig = useMemo(() => cropSignature(pages), [pages]);
   const textEditSig = useMemo(() => textEditSignature(pages), [pages]);
   const addedTextSig = useMemo(() => addedTextSignature(pages), [pages]);
-  const bakeSig = `${cropSig}|${textEditSig}|${addedTextSig}`;
+  const replacementSig = useMemo(() => replacementSignature(pages), [pages]);
+  const bakeSig = `${cropSig}|${textEditSig}|${addedTextSig}|${replacementSig}`;
+  // Per-replacement outcome of the last bake (font used, overflow) for the Find & Replace panel
+  const [replaceOutcome, setReplaceOutcome] = useState<{ results: Record<string, EditResult>; error?: string }>(NO_REPLACE_OUTCOME);
   const lastBakeRef = useRef<{ src: ArrayBuffer | null; sig: string }>({ src: null, sig: '' });
   useEffect(() => {
     if (!sourceBuffer) return;
     if (lastBakeRef.current.src === sourceBuffer && lastBakeRef.current.sig === bakeSig) return;
     let alive = true;
     (async () => {
-      const cropped = await bakeCrops(sourceBuffer, pagesRef.current);
+      // Replacements go first: their coordinates were measured on the source buffer
+      const replaced = await bakeReplacements(sourceBuffer, pagesRef.current);
+      if (!alive) return;
+      const cropped = await bakeCrops(replaced.buffer, pagesRef.current);
       if (!alive) return;
       const { buffer: textBaked } = await bakeTextEdits(cropped, pagesRef.current);
       if (!alive) return;
       const baked = await bakeAddedTexts(textBaked, pagesRef.current);
       if (!alive) return;
       lastBakeRef.current = { src: sourceBuffer, sig: bakeSig };
+      setReplaceOutcome({ results: replaced.results, error: replaced.error });
       setPdfBuffer(baked);
     })();
     return () => { alive = false; };
@@ -584,7 +594,8 @@ export default function App() {
       }));
       const baked = await bakeCrops(buffer, freshPages);
       resetHistory();
-      lastBakeRef.current = { src: buffer, sig: `${cropSignature(freshPages)}|${textEditSignature(freshPages)}|${addedTextSignature(freshPages)}` };
+      setReplaceOutcome(NO_REPLACE_OUTCOME);
+      lastBakeRef.current = { src: buffer, sig: `${cropSignature(freshPages)}|${textEditSignature(freshPages)}|${addedTextSignature(freshPages)}|${replacementSignature(freshPages)}` };
       setSourceBuffer(buffer);
       setPdfBuffer(baked);
       setPages(freshPages);
@@ -700,7 +711,9 @@ export default function App() {
         // Bake any saved crops + text edits inline so the workspace opens
         // already-edited (no blank-buffer flash), and record the key so the
         // rebake effect doesn't immediately re-bake the same thing.
-        const cropBaked = await bakeCrops(workingBuffer, initialPages);
+        const replaced = await bakeReplacements(workingBuffer, initialPages);
+        if (token !== loadTokenRef.current) return;
+        const cropBaked = await bakeCrops(replaced.buffer, initialPages);
         if (token !== loadTokenRef.current) return;
         const { buffer: textBaked } = await bakeTextEdits(cropBaked, initialPages);
         if (token !== loadTokenRef.current) return;
@@ -709,7 +722,8 @@ export default function App() {
 
         activeFileKeyRef.current = fileKey;
         resetHistory();
-        lastBakeRef.current = { src: workingBuffer, sig: `${cropSignature(initialPages)}|${textEditSignature(initialPages)}|${addedTextSignature(initialPages)}` };
+        lastBakeRef.current = { src: workingBuffer, sig: `${cropSignature(initialPages)}|${textEditSignature(initialPages)}|${addedTextSignature(initialPages)}|${replacementSignature(initialPages)}` };
+        setReplaceOutcome({ results: replaced.results, error: replaced.error });
         setSourceBuffer(workingBuffer);
         setPdfBuffer(baked);
         setPages(initialPages);
@@ -1123,7 +1137,7 @@ export default function App() {
         <div className="logo-lockup">
           <div className="logo-icon">P</div>
           <span className="logo-text">PDF Splitter</span>
-          <span className="logo-version">V2.14</span>
+          <span className="logo-version">V2.15</span>
         </div>
 
         {queue.length > 0 && (
@@ -1214,6 +1228,9 @@ export default function App() {
           <Workspace
             pdfFile={pdfFile}
             pdfBuffer={pdfBuffer}
+            sourceBuffer={sourceBuffer ?? pdfBuffer}
+            replaceResults={replaceOutcome.results}
+            replaceError={replaceOutcome.error ?? ''}
             pages={pages}
             presets={presets}
             exportNames={exportNames}

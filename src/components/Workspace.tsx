@@ -23,6 +23,9 @@ import { BasicTagsEditor } from './BasicTagsEditor';
 import { WordListEditor } from './WordListEditor';
 import { TagPopup } from './TagPopup';
 import { PageContextMenu } from './PageContextMenu';
+import { FindReplacePanel } from './FindReplacePanel';
+import type { PreviewOverlay } from './TextOverlay';
+import type { TextReplacement, EditResult } from '../utils/pdfTextEngine';
 import type { MainViewMode, WorkspaceChrome } from './workspaceChrome';
 import { ProcessedPage, loadPdfDocument, sectionSignature } from '../utils/pdfProcessor';
 import { supportsFileSystemAccess, pickOutputDirectory } from '../utils/fileSystem';
@@ -58,11 +61,18 @@ import {
   Smartphone,
   Pencil,
   Plus,
+  Search,
 } from 'lucide-react';
+
+const NO_REPLACEMENTS: TextReplacement[] = [];
 
 interface WorkspaceProps {
   pdfFile?: File;
   pdfBuffer: ArrayBuffer;
+  /** Unbaked source PDF — Find & Replace measures its matches on this */
+  sourceBuffer: ArrayBuffer;
+  replaceResults: Record<string, EditResult>;
+  replaceError: string;
   pages: ProcessedPage[];
   presets: string[];
   exportNames: Record<string, string>;
@@ -114,6 +124,9 @@ const GroupDropZone: React.FC<{ id: string; children: React.ReactNode }> = ({ id
 
 export const Workspace: React.FC<WorkspaceProps> = ({
   pdfBuffer,
+  sourceBuffer,
+  replaceResults,
+  replaceError,
   pages,
   presets,
   exportNames,
@@ -164,6 +177,12 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   // PDF
   const [pdfDoc, setPdfDoc] = useState<any>(null);
   const [loadingPdf, setLoadingPdf] = useState(true);
+  // Find & Replace panel
+  const [showFindReplace, setShowFindReplace] = useState(false);
+  const findOpenRef = useRef(false);
+  findOpenRef.current = showFindReplace;
+  const [textOverlays, setTextOverlays] = useState<PreviewOverlay[]>([]);
+  const [selectedEditId, setSelectedEditId] = useState<string | null>(null);
   // Settings panel
   const [showSettings, setShowSettings] = useState(false);
   const [excludeTagInput, setExcludeTagInput] = useState('');
@@ -289,13 +308,24 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   }, [showSettings]);
 
   // Load PDF
+  const pdfDocRef = useRef<any>(null);
+  const loadedSourceRef = useRef<ArrayBuffer | null>(null);
   useEffect(() => {
     let active = true;
+    // With Find & Replace open, every replacement re-bakes the same file: swap the document
+    // in place instead of dropping to the loading screen, which would reset the panel.
+    const inPlace = findOpenRef.current && !!pdfDocRef.current && loadedSourceRef.current === sourceBuffer;
+    loadedSourceRef.current = sourceBuffer;
     async function load() {
       try {
-        setLoadingPdf(true);
+        if (!inPlace) setLoadingPdf(true);
         const doc = await loadPdfDocument(pdfBuffer);
-        if (active) setPdfDoc(doc);
+        if (!active) return;
+        const previous = pdfDocRef.current;
+        pdfDocRef.current = doc;
+        setPdfDoc(doc);
+        // Repeated nudges would otherwise leave one pdf.js worker alive per re-bake
+        if (inPlace && previous) setTimeout(() => previous.destroy(), 3000);
       } finally {
         if (active) setLoadingPdf(false);
       }
@@ -305,7 +335,12 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   }, [pdfBuffer]);
 
   // New file → open untagged grid (primary tagging surface).
+  const viewSourceRef = useRef<ArrayBuffer | null>(null);
   useEffect(() => {
+    // A Find & Replace re-bake of the same file must not throw the user back to the grid
+    const sameFile = viewSourceRef.current === sourceBuffer;
+    viewSourceRef.current = sourceBuffer;
+    if (sameFile && findOpenRef.current) return;
     const entries = pages
       .map((page, idx) => ({ page, idx }))
       .filter(({ page }) => !page.isDeleted && !page.tag);
@@ -337,6 +372,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     }
 
     function onKey(e: KeyboardEvent) {
+      if ((e.key === 'f' || e.key === 'F') && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setShowFindReplace(true);
+        return;
+      }
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
 
@@ -801,6 +841,84 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   };
 
   const exitSectionGrid = () => exitGridToPageView(primaryIndex);
+
+  // ── Find & Replace: replacements live on their page, so undo/redo and the session cover them ──
+  const allReplacements = useMemo(
+    () => pages.flatMap(p => (p.replacements ?? []).map(r => ({ ...r, pageIndex: p.pageIndex }))),
+    [pages]
+  );
+
+  const mapReplacements = useCallback((
+    fn: (list: TextReplacement[], page: ProcessedPage) => TextReplacement[]
+  ) => {
+    onSetPages(pages.map(p => {
+      const list = p.replacements ?? NO_REPLACEMENTS;
+      const next = fn(list, p);
+      return next === list ? p : { ...p, replacements: next.length ? next : undefined };
+    }));
+  }, [pages, onSetPages]);
+
+  const addReplacements = useCallback((items: TextReplacement[]) => mapReplacements((list, p) => {
+    const mine = items.filter(i => i.pageIndex === p.pageIndex);
+    return mine.length ? [...list, ...mine] : list;
+  }), [mapReplacements]);
+
+  const patchReplacement = useCallback((id: string, change: Partial<TextReplacement>) => mapReplacements(
+    list => (list.some(r => r.id === id) ? list.map(r => (r.id === id ? { ...r, ...change } : r)) : list)
+  ), [mapReplacements]);
+
+  const nudgeReplacement = useCallback((id: string, dx: number, dy: number) => mapReplacements(
+    list => (list.some(r => r.id === id)
+      ? list.map(r => (r.id === id ? { ...r, dx: r.dx + dx, dy: r.dy + dy } : r))
+      : list)
+  ), [mapReplacements]);
+
+  const removeReplacement = useCallback((id: string) => mapReplacements(
+    list => (list.some(r => r.id === id) ? list.filter(r => r.id !== id) : list)
+  ), [mapReplacements]);
+
+  const clearReplacements = useCallback(
+    () => mapReplacements(list => (list.length ? [] : list)),
+    [mapReplacements]
+  );
+
+  const goToSourcePage = useCallback((pageIndex: number) => {
+    const idx = pages.findIndex(p => p.pageIndex === pageIndex && !p.isDeleted);
+    if (idx < 0) return;
+    if (sectionGrid) {
+      exitGridToPageView(idx);
+    } else {
+      setPrimaryIndex(idx);
+      setLastClickedIndex(idx);
+      setSelectedIds(new Set([pages[idx].id]));
+    }
+  }, [pages, sectionGrid, exitGridToPageView]);
+
+  const handleOverlayClick = useCallback((id: string) => {
+    if (!id.startsWith('match-')) setSelectedEditId(id);
+  }, []);
+
+  const handleOverlayMove = useCallback((id: string, dx: number, dy: number) => {
+    setSelectedEditId(id);
+    nudgeReplacement(id, dx, dy);
+  }, [nudgeReplacement]);
+
+  // Highlights are measured on the uncropped source page; shift them into the cropped view
+  const overlaysFor = (page: ProcessedPage | null | undefined): PreviewOverlay[] | undefined => {
+    if (!page || !textOverlays.length) return undefined;
+    const mine = textOverlays.filter(o => o.pageIndex === page.pageIndex);
+    const c = page.crop;
+    if (!c) return mine;
+    return mine.map(o => {
+      const ox = c.x * o.pageW, oy = c.y * o.pageH;
+      return {
+        ...o,
+        rect: [o.rect[0] - ox, o.rect[1] - oy, o.rect[2] - ox, o.rect[3] - oy],
+        pageW: c.w * o.pageW,
+        pageH: c.h * o.pageH,
+      };
+    });
+  };
 
   const startSectionRename = (tag: string) => {
     setRenamingSection(tag);
@@ -1372,6 +1490,13 @@ export const Workspace: React.FC<WorkspaceProps> = ({
               <TypeIcon size={15} />
               <Plus size={9} className="add-text-icon-badge" strokeWidth={3} />
             </button>
+            <button
+              className={`btn-icon${showFindReplace ? ' fr-open' : ''}`}
+              title="Find and replace text (Ctrl+F)"
+              onClick={() => { setShowFindReplace(v => !v); setSelectedEditId(null); }}
+            >
+              <Search size={15} />
+            </button>
             {activePage?.isCover && (
               <button
                 className="btn-icon"
@@ -1462,6 +1587,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({
                   rotation={activePage.rotation}
                   zoom={ZOOM_STEPS[leftZoomIdx]}
                   onContextMenu={(e) => handleThumbContextMenu(primaryIndex, e)}
+                  overlays={overlaysFor(activePage)}
+                  onOverlayClick={handleOverlayClick}
+                  onOverlayMove={handleOverlayMove}
                 />
               ) : (
                 <div className="empty-state">
@@ -1501,6 +1629,9 @@ export const Workspace: React.FC<WorkspaceProps> = ({
                   pageIndex={splitPage.pageIndex}
                   rotation={splitPage.rotation}
                   zoom={ZOOM_STEPS[rightZoomIdx]}
+                  overlays={overlaysFor(splitPage)}
+                  onOverlayClick={handleOverlayClick}
+                  onOverlayMove={handleOverlayMove}
                 />
               ) : (
                 <div className="empty-state">
@@ -1528,6 +1659,26 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         </div>
 
       </main>
+
+      {showFindReplace && (
+        <FindReplacePanel
+          sourceBuffer={sourceBuffer}
+          pages={pages}
+          replacements={allReplacements}
+          editResults={replaceResults}
+          error={replaceError}
+          onAdd={addReplacements}
+          onPatch={patchReplacement}
+          onNudge={nudgeReplacement}
+          onRemove={removeReplacement}
+          onClear={clearReplacements}
+          selectedEditId={selectedEditId}
+          onSelectEdit={setSelectedEditId}
+          onOverlays={setTextOverlays}
+          onGoToPage={goToSourcePage}
+          onClose={() => { setShowFindReplace(false); setSelectedEditId(null); }}
+        />
+      )}
 
       {/* Settings panel */}
       {showSettings && (

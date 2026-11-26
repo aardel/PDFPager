@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { OverlayBox, PreviewOverlay } from './TextOverlay';
 
 interface LargePagePreviewProps {
   pdfDoc: any;
@@ -6,6 +7,10 @@ interface LargePagePreviewProps {
   rotation: number;
   zoom?: number;
   onContextMenu?: (e: React.MouseEvent) => void;
+  /** Find & replace highlight boxes for this page */
+  overlays?: PreviewOverlay[];
+  onOverlayClick?: (id: string) => void;
+  onOverlayMove?: (id: string, dxPts: number, dyPts: number) => void;
 }
 
 export const LargePagePreview: React.FC<LargePagePreviewProps> = ({
@@ -14,6 +19,9 @@ export const LargePagePreview: React.FC<LargePagePreviewProps> = ({
   rotation,
   zoom = 1.0,
   onContextMenu,
+  overlays,
+  onOverlayClick,
+  onOverlayMove,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -126,20 +134,39 @@ export const LargePagePreview: React.FC<LargePagePreviewProps> = ({
         </div>
       )}
       {error && <span style={{ color: 'var(--danger)', fontSize: 13 }}>Failed to render page.</span>}
-      <canvas
-        ref={canvasRef}
+      <div
         style={{
-          width: displayW > 0 ? displayW : undefined,
-          height: displayH > 0 ? displayH : undefined,
-          maxWidth: needsScroll ? undefined : '100%',
-          maxHeight: needsScroll ? undefined : '100%',
+          position: 'relative',
           display: loading && hasRenderedPage.current !== pageIndex ? 'none' : 'block',
           flexShrink: 0,
-          borderRadius: 2,
-          background: '#fff',
-          boxShadow: '0 2px 12px rgba(0,0,0,0.12)',
+          maxWidth: needsScroll ? undefined : '100%',
+          maxHeight: needsScroll ? undefined : '100%',
         }}
-      />
+      >
+        <canvas
+          ref={canvasRef}
+          style={{
+            width: displayW > 0 ? displayW : undefined,
+            height: displayH > 0 ? displayH : undefined,
+            maxWidth: needsScroll ? undefined : '100%',
+            maxHeight: needsScroll ? undefined : '100%',
+            display: 'block',
+            borderRadius: 2,
+            background: '#fff',
+            boxShadow: '0 2px 12px rgba(0,0,0,0.12)',
+          }}
+        />
+        {displayW > 0 && hasRenderedPage.current === pageIndex && overlays?.map(o => (
+          <OverlayBox
+            key={o.id}
+            overlay={o}
+            rotation={rotation}
+            displayW={displayW}
+            onClick={onOverlayClick}
+            onMove={onOverlayMove}
+          />
+        ))}
+      </div>
     </div>
   );
 };

@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, degrees } from 'pdf-lib';
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import { getExportFileName } from './tagUtils';
+import type { TextReplacement } from './pdfTextEngine';
 
 // Set up PDF.js worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
@@ -62,6 +63,7 @@ export interface ProcessedPage {
   crop?: CropRect;     // Optional rectangular crop, applied as a PDF CropBox
   textEdits?: TextEdit[]; // Cover-and-replace text edits (see utils/textEdit.ts)
   addedTexts?: AddedText[]; // Free-standing added text (see utils/addText.ts)
+  replacements?: TextReplacement[]; // Find & replace: true content edits (see utils/pdfTextEngine.ts)
 }
 
 /** Stable signature of the crop set, for deciding when a re-bake is needed. */
@@ -105,7 +107,7 @@ export function sectionSignature(tag: string, pages: ProcessedPage[]): string {
   return JSON.stringify(
     pages
       .filter(p => !p.isDeleted && p.tag === tag)
-      .map(p => ({ i: p.pageIndex, r: p.rotation, c: p.crop, t: p.textEdits, a: p.addedTexts }))
+      .map(p => ({ i: p.pageIndex, r: p.rotation, c: p.crop, t: p.textEdits, a: p.addedTexts, f: p.replacements }))
   );
 }
 
