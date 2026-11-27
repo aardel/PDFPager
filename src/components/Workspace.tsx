@@ -23,9 +23,10 @@ import { BasicTagsEditor } from './BasicTagsEditor';
 import { WordListEditor } from './WordListEditor';
 import { TagPopup } from './TagPopup';
 import { PageContextMenu } from './PageContextMenu';
-import { FindReplacePanel } from './FindReplacePanel';
+import { FindReplacePanel, groupKeyOf } from './FindReplacePanel';
 import type { PreviewOverlay } from './TextOverlay';
-import type { TextReplacement, EditResult } from '../utils/pdfTextEngine';
+import { prefetchDocumentFonts } from '../utils/pdfTextEngine';
+import type { TextReplacement, EditResult, FontReport } from '../utils/pdfTextEngine';
 import type { MainViewMode, WorkspaceChrome } from './workspaceChrome';
 import { ProcessedPage, loadPdfDocument, sectionSignature } from '../utils/pdfProcessor';
 import { supportsFileSystemAccess, pickOutputDirectory } from '../utils/fileSystem';
@@ -65,6 +66,8 @@ import {
 } from 'lucide-react';
 
 const NO_REPLACEMENTS: TextReplacement[] = [];
+// Above this size a file is almost certainly a scan; its fonts are only looked up if Find & Replace is opened
+const FONT_PREFETCH_MAX_BYTES = 60 * 1024 * 1024;
 
 interface WorkspaceProps {
   pdfFile?: File;
@@ -183,6 +186,33 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   findOpenRef.current = showFindReplace;
   const [textOverlays, setTextOverlays] = useState<PreviewOverlay[]>([]);
   const [selectedEditId, setSelectedEditId] = useState<string | null>(null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  // Fonts used by the document's text, fetched shortly after it opens so replacements can keep the typeface
+  const [fontReport, setFontReport] = useState<FontReport[] | null>(null);
+  const fontReportSourceRef = useRef<ArrayBuffer | null>(null);
+  useEffect(() => {
+    if (fontReportSourceRef.current === sourceBuffer) return;
+    if (sourceBuffer.byteLength > FONT_PREFETCH_MAX_BYTES && !showFindReplace) return;
+    let alive = true;
+    setFontReport(null);
+    const timer = setTimeout(() => {
+      fontReportSourceRef.current = sourceBuffer;
+      prefetchDocumentFonts(sourceBuffer)
+        .then(report => { if (alive) setFontReport(report); })
+        .catch(() => { if (alive) setFontReport([]); });
+    }, showFindReplace ? 0 : 1500);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      // Cancelled before it started: let the next run pick this file up again
+      if (fontReportSourceRef.current !== sourceBuffer) fontReportSourceRef.current = null;
+    };
+  }, [sourceBuffer, showFindReplace]);
+
+  const selectReplacement = useCallback((editId: string | null, groupId: string | null) => {
+    setSelectedEditId(editId);
+    setSelectedGroupId(groupId);
+  }, []);
   // Settings panel
   const [showSettings, setShowSettings] = useState(false);
   const [excludeTagInput, setExcludeTagInput] = useState('');
@@ -863,19 +893,25 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     return mine.length ? [...list, ...mine] : list;
   }), [mapReplacements]);
 
-  const patchReplacement = useCallback((id: string, change: Partial<TextReplacement>) => mapReplacements(
-    list => (list.some(r => r.id === id) ? list.map(r => (r.id === id ? { ...r, ...change } : r)) : list)
-  ), [mapReplacements]);
+  // Each of these takes a set of ids so a whole group changes in one undo step
+  const patchReplacements = useCallback((ids: string[], change: Partial<TextReplacement>) => {
+    const set = new Set(ids);
+    mapReplacements(list => (list.some(r => set.has(r.id))
+      ? list.map(r => (set.has(r.id) ? { ...r, ...change } : r))
+      : list));
+  }, [mapReplacements]);
 
-  const nudgeReplacement = useCallback((id: string, dx: number, dy: number) => mapReplacements(
-    list => (list.some(r => r.id === id)
-      ? list.map(r => (r.id === id ? { ...r, dx: r.dx + dx, dy: r.dy + dy } : r))
-      : list)
-  ), [mapReplacements]);
+  const nudgeReplacements = useCallback((ids: string[], dx: number, dy: number) => {
+    const set = new Set(ids);
+    mapReplacements(list => (list.some(r => set.has(r.id))
+      ? list.map(r => (set.has(r.id) ? { ...r, dx: r.dx + dx, dy: r.dy + dy } : r))
+      : list));
+  }, [mapReplacements]);
 
-  const removeReplacement = useCallback((id: string) => mapReplacements(
-    list => (list.some(r => r.id === id) ? list.filter(r => r.id !== id) : list)
-  ), [mapReplacements]);
+  const removeReplacements = useCallback((ids: string[]) => {
+    const set = new Set(ids);
+    mapReplacements(list => (list.some(r => set.has(r.id)) ? list.filter(r => !set.has(r.id)) : list));
+  }, [mapReplacements]);
 
   const clearReplacements = useCallback(
     () => mapReplacements(list => (list.length ? [] : list)),
@@ -894,14 +930,26 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     }
   }, [pages, sectionGrid, exitGridToPageView]);
 
+  // With a group selected, its boxes act as one: a click keeps the group, a drag moves all of it
+  const inSelectedGroup = useCallback((id: string) => {
+    if (!selectedGroupId) return false;
+    const r = allReplacements.find(x => x.id === id);
+    return !!r && groupKeyOf(r) === selectedGroupId;
+  }, [allReplacements, selectedGroupId]);
+
   const handleOverlayClick = useCallback((id: string) => {
-    if (!id.startsWith('match-')) setSelectedEditId(id);
-  }, []);
+    if (id.startsWith('match-') || inSelectedGroup(id)) return;
+    selectReplacement(id, null);
+  }, [inSelectedGroup, selectReplacement]);
 
   const handleOverlayMove = useCallback((id: string, dx: number, dy: number) => {
-    setSelectedEditId(id);
-    nudgeReplacement(id, dx, dy);
-  }, [nudgeReplacement]);
+    if (inSelectedGroup(id)) {
+      nudgeReplacements(allReplacements.filter(r => groupKeyOf(r) === selectedGroupId).map(r => r.id), dx, dy);
+    } else {
+      selectReplacement(id, null);
+      nudgeReplacements([id], dx, dy);
+    }
+  }, [inSelectedGroup, allReplacements, selectedGroupId, nudgeReplacements, selectReplacement]);
 
   // Highlights are measured on the uncropped source page; shift them into the cropped view
   const overlaysFor = (page: ProcessedPage | null | undefined): PreviewOverlay[] | undefined => {
@@ -1493,7 +1541,7 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             <button
               className={`btn-icon${showFindReplace ? ' fr-open' : ''}`}
               title="Find and replace text (Ctrl+F)"
-              onClick={() => { setShowFindReplace(v => !v); setSelectedEditId(null); }}
+              onClick={() => { setShowFindReplace(v => !v); selectReplacement(null, null); }}
             >
               <Search size={15} />
             </button>
@@ -1666,17 +1714,19 @@ export const Workspace: React.FC<WorkspaceProps> = ({
           pages={pages}
           replacements={allReplacements}
           editResults={replaceResults}
+          fontReport={fontReport}
           error={replaceError}
           onAdd={addReplacements}
-          onPatch={patchReplacement}
-          onNudge={nudgeReplacement}
-          onRemove={removeReplacement}
+          onPatch={patchReplacements}
+          onNudge={nudgeReplacements}
+          onRemove={removeReplacements}
           onClear={clearReplacements}
           selectedEditId={selectedEditId}
-          onSelectEdit={setSelectedEditId}
+          selectedGroupId={selectedGroupId}
+          onSelect={selectReplacement}
           onOverlays={setTextOverlays}
           onGoToPage={goToSourcePage}
-          onClose={() => { setShowFindReplace(false); setSelectedEditId(null); }}
+          onClose={() => { setShowFindReplace(false); selectReplacement(null, null); }}
         />
       )}
 

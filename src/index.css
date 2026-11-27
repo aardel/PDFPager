@@ -2535,3 +2535,66 @@ input[type="text"].fr-new {
 [data-theme="dark"] .fr-note.warn,
 [data-theme="dark"] .fr-badge.warn { color: #FFB340; }
 .fr-context mark { color: #1C1C1E; }
+
+/* Find & Replace: one group per search */
+.fr-edit.fr-group { background: var(--bg-app); }
+.fr-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--separator);
+}
+.fr-edit.nested { background: var(--bg-card); }
+
+/* Find & Replace: document fonts */
+.fr-fonts {
+  border-bottom: 1px solid var(--separator);
+  padding: 6px 12px;
+  flex-shrink: 0;
+}
+.fr-fonts-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 2px 0;
+}
+.fr-fonts-toggle:hover { color: var(--text-primary); }
+.fr-fonts-summary { margin-left: auto; font-size: 11px; color: var(--text-tertiary); }
+.fr-fonts-list {
+  list-style: none;
+  margin: 6px 0 2px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.fr-fonts-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.fr-font-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--success);
+}
+.fr-font-dot.none { background: var(--warning); }
+.fr-font-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.fr-font-status { color: var(--text-secondary); flex-shrink: 0; }
+.fr-badge:not(.warn) { background: var(--bg-app); color: var(--text-secondary); }

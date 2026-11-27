@@ -32,6 +32,10 @@ export interface TextMatch {
 
 export interface TextReplacement extends TextMatch {
   id: string;
+  /** Replacements made by the same search share a group and can be adjusted together */
+  group?: string;
+  /** The search text that produced this replacement (the group's label) */
+  find?: string;
   replacement: string;
   /** Manual nudge in points (x right, y down) */
   dx: number;
@@ -42,9 +46,11 @@ export interface TextReplacement extends TextMatch {
 }
 
 export interface EditResult {
-  /** original = the PDF's own embedded font, system = full font from this computer, substitute = lookalike */
-  fontMode: 'original' | 'system' | 'substitute';
+  /** original = the PDF's own embedded font, system = full font from this computer, web = downloaded open font, substitute = lookalike */
+  fontMode: 'original' | 'system' | 'web' | 'substitute';
   fontLabel: string;
+  /** True when a downloaded metric-compatible font stands in for one that cannot be downloaded */
+  standIn: boolean;
   /** Characters the PDF's embedded font does not contain */
   missing: string;
   newWidth: number;
@@ -54,7 +60,16 @@ export interface EditResult {
   rect: Rect;
 }
 
-export type FontProvider = (fontName: string) => Promise<Uint8Array | null>;
+export interface ProvidedFont {
+  data: Uint8Array;
+  kind: 'system' | 'web';
+  /** Name of the font actually supplied */
+  label: string;
+  standIn: boolean;
+}
+
+/** Supplies a full font for a PDF font name; chars are the characters it will need to draw. */
+export type FontProvider = (fontName: string, chars: string) => Promise<ProvidedFont | null>;
 
 interface Style {
   fontName: string;
@@ -89,7 +104,7 @@ export const cleanFontName = (name: string) => name.replace(SUBSET_PREFIX, '');
 
 async function analyze(source: ArrayBuffer): Promise<Analysis> {
   const mupdf = await loadMupdf();
-  const doc = mupdf.Document.openDocument(new Uint8Array(source.slice(0)), 'application/pdf');
+  const doc = mupdf.Document.openDocument(new Uint8Array(source), 'application/pdf');
   const styles: Style[] = [];
   const styleIndex = new Map<string, number>();
   const glyphs = new Map<string, Map<number, number>>();
@@ -177,6 +192,8 @@ async function analyze(source: ArrayBuffer): Promise<Analysis> {
       pages.push({ w: b[2] - b[0], h: b[3] - b[1], lines });
       list.destroy();
       page.destroy();
+      // This runs on the main thread, also right after a file opens: let the UI breathe
+      if (i % 4 === 3) await new Promise(resolve => setTimeout(resolve, 0));
     }
   } finally {
     doc.destroy();
@@ -256,12 +273,17 @@ export async function findText(
   return { matches, hasText: an.hasText, truncated };
 }
 
+const KNOWN_SANS = /sans|roboto|arial|helvet|calibri|verdana|tahoma|segoe|lato|inter|montserrat|poppins|ubuntu|nunito|raleway|oswald|gotham|futura|avenir|myriad|frutiger|univers|gill|trebuchet|franklin|din\b|proxima|barlow|rubik|karla|manrope|mulish|quicksand|cabin|arimo|carlito/i;
+const KNOWN_SERIF = /times|georgia|garamond|cambria|serif|roman|bookman|palatino|baskerville|caslon|minion|merriweather|playfair|lora|tinos|caladea|gelasio/i;
+
 function base14Name(fontName: string, flags: { mono: boolean; serif: boolean; bold: boolean; italic: boolean }) {
   const bold = flags.bold || /bold|black|heavy|semibold|demi/i.test(fontName);
   const italic = flags.italic || /italic|oblique/i.test(fontName);
   if (flags.mono || /courier|mono|consol/i.test(fontName))
     return 'Courier' + (bold && italic ? '-BoldOblique' : bold ? '-Bold' : italic ? '-Oblique' : '');
-  if (flags.serif || /times|georgia|garamond|cambria|serif|roman|book/i.test(fontName) && !/sans/i.test(fontName))
+  // The serif flag inside PDFs is often wrong (Roboto subsets claim it), so a known family name wins
+  const serif = KNOWN_SANS.test(fontName) ? false : (KNOWN_SERIF.test(fontName) || flags.serif);
+  if (serif)
     return 'Times' + (bold && italic ? '-BoldItalic' : bold ? '-Bold' : italic ? '-Italic' : '-Roman');
   return 'Helvetica' + (bold && italic ? '-BoldOblique' : bold ? '-Bold' : italic ? '-Oblique' : '');
 }
@@ -318,18 +340,24 @@ export async function applyTextEdits(
     const missingIn = (e: TextReplacement) =>
       [...new Set(Array.from(e.replacement))].filter(c => c !== ' ' && !embeddedGid(e.fontName, c.codePointAt(0)!));
 
-    const systemFonts = new Map<string, import('mupdf').Font | null>();
+    const providedFonts = new Map<string, { font: import('mupdf').Font; info: ProvidedFont } | null>();
     if (fontProvider) {
-      const wanted = new Set(edits.filter(e => missingIn(e).length).map(e => e.fontName));
-      for (const name of wanted) {
-        let font: import('mupdf').Font | null = null;
+      // One request per font, covering every character its replacements will draw
+      const wanted = new Map<string, Set<string>>();
+      for (const e of edits) {
+        if (!missingIn(e).length) continue;
+        if (!wanted.has(e.fontName)) wanted.set(e.fontName, new Set());
+        for (const ch of Array.from(e.replacement)) wanted.get(e.fontName)!.add(ch);
+      }
+      for (const [name, chars] of wanted) {
+        let entry: { font: import('mupdf').Font; info: ProvidedFont } | null = null;
         try {
-          const data = await fontProvider(cleanFontName(name));
-          if (data) font = new mupdf.Font(cleanFontName(name), data);
+          const info = await fontProvider(cleanFontName(name), [...chars].join(''));
+          if (info) entry = { font: new mupdf.Font(info.label, info.data), info };
         } catch {
-          font = null;
+          entry = null;
         }
-        systemFonts.set(name, font);
+        providedFonts.set(name, entry);
       }
     }
 
@@ -372,12 +400,13 @@ export async function applyTextEdits(
         let fontMode: EditResult['fontMode'];
         let fontKey: string;
         let gidOf: (cp: number) => number;
-        const system = missing.length ? systemFonts.get(e.fontName) : null;
+        const provided = missing.length ? providedFonts.get(e.fontName) ?? null : null;
+        const system = provided?.font;
         if (!missing.length && own) {
           font = own; fontMode = 'original'; fontKey = e.fontName;
           gidOf = cp => embeddedGid(e.fontName, cp);
         } else if (system && cps.every(cp => cp === 32 || system.encodeCharacter(cp))) {
-          font = system; fontMode = 'system'; fontKey = `system:${e.fontName}`;
+          font = system; fontMode = provided!.info.kind; fontKey = `${provided!.info.kind}:${e.fontName}`;
           gidOf = cp => system.encodeCharacter(cp);
           addedFullFont = true;
         } else {
@@ -431,7 +460,9 @@ export async function applyTextEdits(
         ];
         results[e.id] = {
           fontMode,
-          fontLabel: fontMode === 'substitute' ? font.getName() : cleanFontName(e.fontName),
+          fontLabel: fontMode === 'substitute' ? font.getName()
+            : fontMode === 'original' ? cleanFontName(e.fontName) : provided!.info.label,
+          standIn: fontMode === 'web' && provided!.info.standIn,
           missing: missing.join(''),
           newWidth,
           overflow: newWidth - e.width,
@@ -512,15 +543,156 @@ async function fontAccessGranted(): Promise<boolean> {
   }
 }
 
-export const systemFontProvider: FontProvider = async name => {
+export const systemFontProvider: FontProvider = async (name, chars) => {
   if (!localFonts && await fontAccessGranted()) primeSystemFonts();
   if (!localFonts) return null;
+  void chars;
   const map = await localFonts;
   const key = fontKey(name);
   const hit = map.get(key) ?? map.get(key.replace(/(mt|ps|psmt)$/, '')) ?? map.get(`${key}regular`);
   if (!hit) return null;
-  return new Uint8Array(await (await hit.blob()).arrayBuffer());
+  return {
+    data: new Uint8Array(await (await hit.blob()).arrayBuffer()),
+    kind: 'system',
+    label: hit.fullName || name,
+    standIn: false,
+  };
 };
+
+// ── Open fonts downloaded on demand (Fontsource files served by jsDelivr) ──
+// Only the font family name leaves the browser; nothing from the document itself is sent.
+
+const FONT_CDN = 'https://cdn.jsdelivr.net/fontsource/fonts';
+/** Families the built-in base-14 fonts already match in metrics: no download needed. */
+const BUILTIN_FAMILY = /^(arial|helvetica|times|courier|symbol|zapfdingbats)/;
+/** Proprietary families with an open, metric-compatible equivalent. */
+const STAND_INS: Record<string, { id: string; label: string }> = {
+  calibri: { id: 'carlito', label: 'Carlito' },
+  cambria: { id: 'caladea', label: 'Caladea' },
+  georgia: { id: 'gelasio', label: 'Gelasio' },
+};
+
+interface ParsedFontName { words: string[]; weight: number; italic: boolean }
+
+/** "TimesNewRomanPS-BoldItalicMT" → family words [times, new, roman], weight 700, italic. */
+export function parseFontName(raw: string): ParsedFontName {
+  const words = cleanFontName(raw)
+    .replace(/[-_,]+/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase().split(/\s+/).filter(Boolean);
+  let weight = 400;
+  let italic = false;
+  const noise = new Set(['mt', 'ps', 'psmt', 'regular', 'normal', 'std', 'lt']);
+  while (words.length > 1) {
+    const w = words[words.length - 1];
+    const prev = words[words.length - 2];
+    if (noise.has(w)) { words.pop(); continue; }
+    if (w === 'italic' || w === 'oblique' || w === 'it') { italic = true; words.pop(); continue; }
+    if (w === 'bold') {
+      words.pop();
+      if (prev === 'semi' || prev === 'demi') { weight = 600; words.pop(); }
+      else if (prev === 'extra' || prev === 'ultra') { weight = 800; words.pop(); }
+      else weight = 700;
+      continue;
+    }
+    if (w === 'light') {
+      words.pop();
+      if (prev === 'extra' || prev === 'ultra') { weight = 200; words.pop(); }
+      else weight = 300;
+      continue;
+    }
+    const single: Record<string, number> = {
+      thin: 100, extralight: 200, ultralight: 200, medium: 500, semibold: 600, demibold: 600, demi: 600,
+      extrabold: 800, ultrabold: 800, heavy: 800, black: 900,
+    };
+    if (single[w]) { weight = single[w]; words.pop(); continue; }
+    break;
+  }
+  return { words, weight, italic };
+}
+
+function subsetFor(chars: string): string {
+  let ext = false;
+  for (const ch of Array.from(chars)) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0x0400 && cp <= 0x04ff) return 'cyrillic';
+    if (cp >= 0x0370 && cp <= 0x03ff) return 'greek';
+    if ((cp >= 0x0100 && cp <= 0x024f) || (cp >= 0x1e00 && cp <= 0x1eff)) ext = true;
+  }
+  return ext ? 'latin-ext' : 'latin';
+}
+
+const webFontCache = new Map<string, Promise<Uint8Array | null>>();
+function fetchFontFile(path: string): Promise<Uint8Array | null> {
+  let p = webFontCache.get(path);
+  if (!p) {
+    p = fetch(`${FONT_CDN}/${path}`)
+      .then(async r => (r.ok ? new Uint8Array(await r.arrayBuffer()) : null))
+      .catch(() => null);
+    webFontCache.set(path, p);
+  }
+  return p;
+}
+
+type WebFontPlan =
+  | { status: 'builtin' }
+  | { status: 'web'; id: string; label: string; standIn: boolean; weight: number; italic: boolean };
+
+function planWebFont(fontName: string): WebFontPlan {
+  const { words, weight, italic } = parseFontName(fontName);
+  const key = words.join('');
+  if (BUILTIN_FAMILY.test(key)) return { status: 'builtin' };
+  const standIn = Object.keys(STAND_INS).find(k => key.startsWith(k));
+  if (standIn) return { status: 'web', ...STAND_INS[standIn], standIn: true, weight, italic };
+  const label = words.map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
+  return { status: 'web', id: words.join('-'), label, standIn: false, weight, italic };
+}
+
+export const webFontProvider: FontProvider = async (fontName, chars) => {
+  const plan = planWebFont(fontName);
+  if (plan.status !== 'web') return null;
+  const subset = subsetFor(chars);
+  const style = plan.italic ? 'italic' : 'normal';
+  // Not every family ships every weight: fall back to the nearest of regular/bold
+  const weights = [...new Set([plan.weight, plan.weight >= 600 ? 700 : 400])];
+  for (const w of weights) {
+    const data = await fetchFontFile(`${plan.id}@latest/${subset}-${w}-${style}.ttf`);
+    if (data) return { data, kind: 'web', label: plan.label, standIn: plan.standIn };
+  }
+  return null;
+};
+
+/** The exact font from this computer when allowed, otherwise an open font from the web. */
+export const documentFontProvider: FontProvider = async (fontName, chars) =>
+  (await systemFontProvider(fontName, chars)) ?? (await webFontProvider(fontName, chars));
+
+export interface FontReport {
+  name: string;
+  /** downloaded = same family fetched, standin = metric-compatible equivalent fetched,
+   *  builtin = covered by a built-in match, none = a lookalike will be used */
+  status: 'downloaded' | 'standin' | 'builtin' | 'none';
+  label: string;
+}
+
+/**
+ * Lists the fonts a document's text uses and downloads the ones available as open fonts, so the
+ * first replacement does not wait on the network. Returns an empty list for scanned documents.
+ */
+export async function prefetchDocumentFonts(source: ArrayBuffer): Promise<FontReport[]> {
+  const an = await getAnalysis(source);
+  if (!an.hasText) return [];
+  const names = [...an.glyphs.keys()];
+  const report = await Promise.all(names.map(async (raw): Promise<FontReport> => {
+    const name = cleanFontName(raw);
+    const plan = planWebFont(raw);
+    if (plan.status === 'builtin') return { name, status: 'builtin', label: 'Built-in match' };
+    const got = await webFontProvider(raw, '');
+    if (!got) return { name, status: 'none', label: 'Not available' };
+    return { name, status: got.standIn ? 'standin' : 'downloaded', label: got.label };
+  }));
+  return report.sort((a, b) => a.name.localeCompare(b.name));
+}
 
 // ── Bake step ──
 
@@ -549,7 +721,7 @@ export async function bakeReplacements(source: ArrayBuffer, pages: ProcessedPage
   const edits = pages.flatMap(p => (p.replacements ?? []).map(r => ({ ...r, pageIndex: p.pageIndex })));
   if (!edits.length) return { buffer: source, results: {} };
   try {
-    return await applyTextEdits(source, edits, systemFontProvider);
+    return await applyTextEdits(source, edits, documentFontProvider);
   } catch (err: any) {
     console.error('Find & replace bake failed:', err);
     return { buffer: source, results: {}, error: err?.message || 'Could not apply the text replacements.' };
